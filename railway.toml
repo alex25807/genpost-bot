@@ -1,0 +1,3 @@
+# Один сервис: FastAPI + Telegram-бот делят один Railway Volume.
+[deploy]
+startCommand = "python start.py"
