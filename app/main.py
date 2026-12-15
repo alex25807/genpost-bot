@@ -1,6 +1,5 @@
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-import json
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException
@@ -8,6 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.config import settings
+from app.runtime_data import ensure_runtime_data, load_analytics, save_analytics
 from app.models import (
     GenerateImageRequest,
     GenerateImageResponse,
@@ -29,9 +29,9 @@ from app.services import ContentGeneratorService, build_image_prompt_hint
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
-ANALYTICS_FILE = BASE_DIR / "genpost_bot_analytics.json"
 
 app = FastAPI(title="Unified VK/TG Post Generator", version="1.0.0")
+ensure_runtime_data()
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
@@ -48,25 +48,11 @@ def _utc_now() -> datetime:
 
 
 def _load_analytics() -> dict:
-    if not ANALYTICS_FILE.exists():
-        return {"events": [], "subscriptions": {}, "payment_events": []}
-    try:
-        data = json.loads(ANALYTICS_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {"events": [], "subscriptions": {}, "payment_events": []}
-    if not isinstance(data, dict):
-        return {"events": [], "subscriptions": {}, "payment_events": []}
-    return {
-        "events": data.get("events", []) if isinstance(data.get("events"), list) else [],
-        "subscriptions": data.get("subscriptions", {}) if isinstance(data.get("subscriptions"), dict) else {},
-        "payment_events": data.get("payment_events", []) if isinstance(data.get("payment_events"), list) else [],
-    }
+    return load_analytics()
 
 
 def _save_analytics(payload: dict) -> None:
-    payload["events"] = payload.get("events", [])[-5000:]
-    payload["payment_events"] = payload.get("payment_events", [])[-2000:]
-    ANALYTICS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_analytics(payload)
 
 
 def _apply_paid_subscription(

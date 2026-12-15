@@ -31,11 +31,23 @@ python main.py
 
 5. Открыть в браузере [http://127.0.0.1:8000](http://127.0.0.1:8000).
 
+Чтобы локально поднять API и Telegram-бота вместе (как на Railway):
+
+```bash
+python start.py
+```
+
 ## Диалоговый режим Telegram-бота
-Для запуска бота `ГенПост` в диалоговом режиме:
+Каноническая реализация — `app/genpost_bot.py`. Корневой `genpost_bot.py` — тонкая обёртка, чтобы старая команда продолжала работать.
 
 ```bash
 python genpost_bot.py
+```
+
+или:
+
+```bash
+python -m app.genpost_bot
 ```
 
 Что умеет бот:
@@ -76,7 +88,52 @@ python genpost_bot.py
 4. `TELEGRAM_BOT_TOKEN`
 5. `TELEGRAM_CHAT_ID`
 
-Дополнительно: `MONETIZATION_ENABLED`, `TRIAL_FREE_POSTS`, `SUBSCRIPTION_*`, `YOOKASSA_*`, `PAYMENT_WEBHOOK_SECRET` — см. комментарии в `.env.example`.
+Дополнительно: `MONETIZATION_ENABLED`, `TRIAL_FREE_POSTS`, `SUBSCRIPTION_*`, `YOOKASSA_*`, `PAYMENT_WEBHOOK_SECRET`, `GENPOST_DATA_DIR` — см. комментарии в `.env.example`.
+
+## Данные между деплоями (Railway Volume)
+
+JSON-состояние бота, события оплаты и сгенерированные картинки больше не должны жить рядом с кодом: при каждом деплое Railway поднимает новый контейнер и эти файлы пропадают.
+
+Все runtime-файлы пишутся в **один** каталог, общий для web API и бота:
+
+| Файл / каталог | Назначение |
+| --- | --- |
+| `genpost_bot_state.json` | сессии, trial |
+| `genpost_bot_analytics.json` | события, подписки, `payment_events` (webhooks оплаты) |
+| `genpost_bot_runtime.json` | polling offset |
+| `genpost_bot.lock` | защита от двух экземпляров polling |
+| `generated_images/` | локальные картинки (`local://…`) |
+
+Откуда берётся каталог (первый непустой):
+
+1. `GENPOST_DATA_DIR`
+2. `RAILWAY_VOLUME_MOUNT_PATH` (Railway выставляет сам, если Volume примонтирован)
+3. корень репозитория — локальный режим как раньше
+
+Каталог создаётся автоматически. Если в новом месте файлов ещё нет, а в корне проекта или в `app/` остались старые — они копируются один раз, без перезаписи.
+
+Volume на Railway крепится **только к одному сервису**. Поэтому API и бот запускаются вместе командой `python start.py` (см. `Procfile`, `nixpacks.toml`, `railway.toml`): web слушает `PORT`, бот polling идёт рядом и при падении перезапускается. Не поднимайте web и бота двумя отдельными сервисами — они не смогут делить Volume, и webhooks оплаты снова попадут в другой файл.
+
+### Что сделать владельцу в Railway (после мержа этого PR)
+
+1. В проекте откройте сервис приложения (тот, который уже деплоит этот репозиторий). Два отдельных сервиса «web» и «bot» не нужны.
+2. Создайте Volume: Command Palette (`⌘K` / `Ctrl+K`) → **Add Volume**, либо правый клик по холсту проекта → **Add Volume**. Подключите Volume к этому сервису.
+3. Mount path укажите **`/data`** (абсолютный путь). Railway сам выставит `RAILWAY_VOLUME_MOUNT_PATH=/data`.
+4. В Variables сервиса задайте:
+   - `GENPOST_DATA_DIR=/data` (явно; можно опустить, если Volume уже примонтирован в `/data`)
+   - остальные секреты как раньше (`TELEGRAM_BOT_TOKEN`, `OPENAI_API_KEY`, …)
+   - `PORT` Railway выставляет сам — не переопределяйте без нужды
+5. Start Command должен быть **`python start.py`**. В репозитории это уже задано через `Procfile` / `nixpacks.toml` / `railway.toml`. Если в дашборде вручную стоит `python main.py` — замените на `python start.py`, иначе бот не запустится.
+6. Задеплойте. В логах должна появиться строка `Runtime data directory: /data`. Файлы: `/data/genpost_bot_state.json`, `/data/genpost_bot_analytics.json`, `/data/genpost_bot_runtime.json`, `/data/generated_images/`.
+7. Проверьте `GET /api/health` и что бот отвечает в Telegram. Оплата через webhook и `/plan` в боте читают один и тот же `genpost_bot_analytics.json`.
+
+Volume недоступен на этапе build — писать данные можно только в start command (так и сделано).
+
+## Тесты
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## API
 1. `GET /api/health`

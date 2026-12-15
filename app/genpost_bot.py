@@ -5,7 +5,6 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 import math
-from pathlib import Path
 import uuid
 
 import requests
@@ -14,6 +13,14 @@ from app.config import settings
 from app.image_storage import load_image_bytes, should_upload_image_as_file
 from app.publishers.telegram import TelegramPublisher
 from app.publishers.vk import VKPublisher
+from app.runtime_data import (
+    ensure_runtime_data,
+    load_analytics,
+    lock_path,
+    runtime_path,
+    save_analytics,
+    state_path,
+)
 from app.services import ContentGeneratorService, build_image_prompt_hint
 
 
@@ -30,10 +37,7 @@ PLATFORM_OPTIONS = {
     "both": ["telegram", "vk"],
 }
 
-STATE_FILE = Path(__file__).resolve().with_name("genpost_bot_state.json")
-RUNTIME_FILE = Path(__file__).resolve().with_name("genpost_bot_runtime.json")
-LOCK_FILE = Path(__file__).resolve().with_name("genpost_bot.lock")
-ANALYTICS_FILE = Path(__file__).resolve().with_name("genpost_bot_analytics.json")
+# Runtime files live in GENPOST_DATA_DIR / RAILWAY_VOLUME_MOUNT_PATH (see app.runtime_data).
 
 
 @dataclass
@@ -169,6 +173,7 @@ class TelegramBotClient:
 
 class GenPostDialogBot:
     def __init__(self) -> None:
+        ensure_runtime_data()
         self.bot = TelegramBotClient()
         self.sessions: dict[int, ChatSession] = self._load_sessions()
         self.offset: int | None = self._load_offset()
@@ -176,33 +181,21 @@ class GenPostDialogBot:
         self.analytics: dict = self._load_analytics()
 
     def _load_analytics(self) -> dict:
-        if not ANALYTICS_FILE.exists():
-            return {"events": [], "subscriptions": {}}
-        try:
-            data = json.loads(ANALYTICS_FILE.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return {"events": [], "subscriptions": {}}
-        if not isinstance(data, dict):
-            return {"events": [], "subscriptions": {}}
-        events = data.get("events")
-        subscriptions = data.get("subscriptions")
-        return {
-            "events": events if isinstance(events, list) else [],
-            "subscriptions": subscriptions if isinstance(subscriptions, dict) else {},
-        }
+        return load_analytics()
 
     def _save_analytics(self) -> None:
-        payload = {
-            "events": self.analytics.get("events", [])[-5000:],
-            "subscriptions": self.analytics.get("subscriptions", {}),
-        }
-        ANALYTICS_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        save_analytics(self.analytics)
+
+    def _refresh_analytics(self) -> None:
+        """Перечитывает общий файл, чтобы подхватить webhooks оплаты без рестарта."""
+        self.analytics = self._load_analytics()
 
     def _load_offset(self) -> int | None:
-        if not RUNTIME_FILE.exists():
+        path = runtime_path()
+        if not path.exists():
             return None
         try:
-            data = json.loads(RUNTIME_FILE.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             offset = data.get("offset")
             return int(offset) if offset is not None else None
         except (json.JSONDecodeError, OSError, ValueError, TypeError):
@@ -210,12 +203,14 @@ class GenPostDialogBot:
 
     def _save_runtime(self) -> None:
         payload = {"offset": self.offset}
-        RUNTIME_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        path = runtime_path()
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _acquire_lock(self) -> None:
-        if LOCK_FILE.exists():
+        path = lock_path()
+        if path.exists():
             try:
-                pid = int(LOCK_FILE.read_text(encoding="utf-8").strip())
+                pid = int(path.read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
                 pid = None
 
@@ -224,7 +219,7 @@ class GenPostDialogBot:
                     f"GenPost bot уже запущен в другом процессе (PID {pid}). Остановите старый экземпляр перед новым запуском."
                 )
 
-        LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+        path.write_text(str(os.getpid()), encoding="utf-8")
 
     @staticmethod
     def _pid_exists(pid: int) -> bool:
@@ -250,19 +245,21 @@ class GenPostDialogBot:
 
     def _release_lock(self) -> None:
         try:
-            if LOCK_FILE.exists():
-                lock_pid = LOCK_FILE.read_text(encoding="utf-8").strip()
+            path = lock_path()
+            if path.exists():
+                lock_pid = path.read_text(encoding="utf-8").strip()
                 if lock_pid == str(os.getpid()):
-                    LOCK_FILE.unlink()
+                    path.unlink()
         except OSError:
             pass
 
     def _load_sessions(self) -> dict[int, ChatSession]:
-        if not STATE_FILE.exists():
+        path = state_path()
+        if not path.exists():
             return {}
 
         try:
-            raw_data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return {}
 
@@ -280,7 +277,7 @@ class GenPostDialogBot:
 
     def _save_sessions(self) -> None:
         serialized = {str(chat_id): asdict(session) for chat_id, session in self.sessions.items()}
-        STATE_FILE.write_text(json.dumps(serialized, ensure_ascii=False, indent=2), encoding="utf-8")
+        state_path().write_text(json.dumps(serialized, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def run(self) -> None:
         self._acquire_lock()
@@ -344,6 +341,7 @@ class GenPostDialogBot:
         return bool(settings.admin_chat_id) and str(chat_id) == str(settings.admin_chat_id)
 
     def _subscription_expires_at(self, chat_id: int) -> datetime | None:
+        self._refresh_analytics()
         raw = self.analytics.get("subscriptions", {}).get(str(chat_id))
         if not raw:
             return None
@@ -390,6 +388,7 @@ class GenPostDialogBot:
             "cost_usd_est": round(usd_cost, 6),
             "cost_rub_est": round(usd_cost * settings.usd_to_rub, 2),
         }
+        self._refresh_analytics()
         self.analytics.setdefault("events", []).append(event)
         self._save_analytics()
 
@@ -462,6 +461,7 @@ class GenPostDialogBot:
 
     def _grant_subscription(self, target_chat_id: str, days: int = 30) -> str:
         expires_at = self._utc_now() + timedelta(days=max(1, days))
+        self._refresh_analytics()
         self.analytics.setdefault("subscriptions", {})[str(target_chat_id)] = expires_at.isoformat()
         self._save_analytics()
         return expires_at.astimezone().strftime("%d.%m.%Y %H:%M")
@@ -469,6 +469,7 @@ class GenPostDialogBot:
     def _weekly_report_text(self) -> str:
         now = self._utc_now()
         since = now - timedelta(days=7)
+        self._refresh_analytics()
         events = self.analytics.get("events", [])
         week_events = []
         for event in events:
